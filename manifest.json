@@ -1,11 +1,11 @@
 {
-  "name": "ImobiCRM",
-  "short_name": "ImobiCRM",
+  "name": "PR Correa",
+  "short_name": "PR Correa",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#F3EEE2",
-  "theme_color": "#23291F",
+  "background_color": "#F8F7F4",
+  "theme_color": "#0b0b0b",
   "orientation": "portrait-primary",
   "icons": [
     { "src": "icons/icon-96.png", "sizes": "96x96", "type": "image/png", "purpose": "any maskable" }

@@ -3,13 +3,13 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ImobiCRM</title>
+<title>PR Correa</title>
 <link rel="manifest" href="manifest.json">
-<meta name="theme-color" content="#23291F">
+<meta name="theme-color" content="#0b0b0b">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="ImobiCRM">
+<meta name="apple-mobile-web-app-title" content="PR Correa">
 <link rel="apple-touch-icon" href="icons/icon-96.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -18,20 +18,20 @@
 <script src="config.js"></script>
 <style>
 :root{
-  --paper:#F3EEE2;
-  --paper-2:#EAE1CC;
-  --paper-3:#FBF9F3;
-  --ink:#23291F;
-  --ink-soft:#5B5B4E;
+  --paper:#F8F7F4;
+  --paper-2:#EDEBE4;
+  --paper-3:#FCFBF9;
+  --ink:#0b0b0b;
+  --ink-soft:#56524A;
   --verde:#2F5233;
   --verde-soft:#e3e9df;
   --vermelho:#8C2F2F;
   --vermelho-soft:#f3e3df;
-  --latao:#9c7a3f;
-  --latao-soft:#f1e6cf;
+  --latao:#B8933E;
+  --latao-soft:#f3e9d4;
   --azul:#35566B;
   --azul-soft:#e1e8ec;
-  --line:#C9C0AC;
+  --line:#D9D4C9;
   --radius:3px;
   --display: 'Fraunces', Georgia, 'Times New Roman', serif;
   --body: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -2160,6 +2160,57 @@ function openLeadForm(existing){
   });
 }
 
+// Tenta extrair uma faixa numérica (m²) do texto livre que o corretor digita em "tamanho desejado"
+// (ex.: "300 a 500 m²", "300-500", "acima de 400", "até 600"). Usado só pelo casamento automático
+// lead x imóvel abaixo -- se não achar nada reconhecível, devolve null (sem filtro por tamanho).
+function parseFaixaTamanho(txt){
+  if(!txt) return null;
+  const baixo = String(txt).toLowerCase();
+  const nums = baixo.replace(',', '.').match(/\d+(\.\d+)?/g);
+  if(!nums || !nums.length) return null;
+  const vals = nums.map(Number);
+  if(/acima|mais de|>/.test(baixo)) return {min:vals[0], max:Infinity};
+  if(/at[eé]|abaixo|menos de|</.test(baixo)) return {min:0, max:vals[0]};
+  if(vals.length>=2) return {min:Math.min(vals[0],vals[1]), max:Math.max(vals[0],vals[1])};
+  return {min:vals[0]*0.8, max:vals[0]*1.2}; // um único número vira uma faixa de +-20%
+}
+// Casamento automático lead x imóvel: dá uma pontuação pra cada lote DISPONÍVEL, cruzando
+// orçamento, tamanho desejado e o empreendimento de interesse do lead (quando o lead já tem um
+// definido). Não é busca exata -- é "esses aqui valem a pena mostrar", pro corretor não precisar
+// vasculhar o estoque manualmente toda vez que abre um lead. Devolve só quem teve algum critério
+// batendo (score>0), do mais pro menos relevante.
+function imoveisSugeridosParaLead(lead, limite){
+  limite = limite || 3;
+  const faixa = parseFaixaTamanho(lead.tamanhoLoteDesejado);
+  const orc = Number(lead.orcamento||0);
+  return state.imoveis
+    .filter(im=>im.status==='Disponível')
+    .filter(im=> !lead.produtoId || im.produtoId===lead.produtoId)
+    .map(im=>{
+      let score = 0; const motivos = [];
+      const valor = Number(im.valores.valor||0);
+      if(lead.produtoId && im.produtoId===lead.produtoId){ score += 30; motivos.push('empreendimento de interesse'); }
+      if(orc>0 && valor>0){
+        if(valor<=orc){ score += 35; motivos.push('dentro do orçamento'); }
+        else if(valor<=orc*1.15){ score += 15; motivos.push('até 15% acima do orçamento'); }
+        else return null; // muito acima do orçamento -- não sugere
+      }
+      const area = Number(im.caracteristicas.areaTotal)||0;
+      if(faixa && area>0){
+        if(area>=faixa.min && area<=faixa.max){ score += 35; motivos.push('tamanho desejado'); }
+        else{
+          const refMax = faixa.max===Infinity ? faixa.min : faixa.max;
+          const dist = area<faixa.min ? faixa.min-area : area-refMax;
+          if(dist <= (refMax*0.2 || 50)){ score += 15; motivos.push('tamanho próximo do desejado'); }
+        }
+      }
+      return score>0 ? {imovel:im, score, motivos} : null;
+    })
+    .filter(Boolean)
+    .sort((a,b)=>b.score-a.score)
+    .slice(0, limite);
+}
+
 function openLeadDetail(id){
   const lead = state.leads.find(l=>l.id===id);
   if(!lead) return;
@@ -2170,6 +2221,10 @@ function openLeadDetail(id){
         <button class="btn-sm btn-outline modal-close" id="closeDetail">Fechar</button>
         <h3>${lead.nome}</h3>
         <div style="margin-bottom:6px;">${stamp(lead.status)} ${roletaBadgeHtml(lead)} ${scoreBadgeHtml(lead)} ${lead.canalEntrada===LEAD_CANAL_LAIS?'<span class="stamp s-azul">🤖 Via Laís</span>':''} <span class="mono" style="font-size:11px; color:var(--ink-soft); margin-left:8px;">criado em ${fmtDate(lead.dataCriacao)}</span>${isGestor()?` <span class="mono" style="font-size:11px; color:var(--ink-soft);">· ${corretorNome(lead.corretorId)}</span>`:''}${leadPendenciaInfo(lead)?` <span class="stamp s-vermelho">⚠ Pendente — agende a próxima ação</span>`:''}</div>
+        ${(()=>{ const pend = leadPendenciaInfo(lead); return (pend && lead.telefone) ? `<div class="card" style="margin-bottom:14px; padding:10px 14px; border-color:var(--vermelho); background:var(--vermelho-soft); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <span style="font-size:12.5px;">⚠ ${pend.tipo==='agendamento vencido' ? `Agendamento vencido há ${pend.dias} dia(s)` : `Sem contato há ${tempoSemInteracaoTexto(lead)}`} — hora de retomar.</span>
+          <button class="btn-sm" id="btnRetomarLead">✨ Gerar mensagem de retomada</button>
+        </div>` : ''; })()}
         <div style="margin-bottom:14px; font-size:11px; color:var(--ink-soft);">
           ${[['Qualificado',lead.dataQualificado],['Visita agendada',lead.dataVisitaAgendada],['Visita realizada',lead.dataVisitaRealizada],['Proposta',lead.dataProposta],['Venda',lead.dataVenda]].filter(([,d])=>d).map(([label,d])=>`✓ ${label}: ${fmtDate(d)}`).join('   ')}
         </div>
@@ -2199,6 +2254,13 @@ function openLeadDetail(id){
         </div>
         ${(()=>{ const p = state.produtos.find(x=>x.id===lead.produtoId); return p ? `<div style="margin-bottom:10px;"><span class="stamp s-azul">📦 ${p.nome}</span></div>` : ''; })()}
         ${(()=>{ const im = state.imoveis.find(i=>i.id===lead.imovelInteresseId); return im ? `<div class="card" style="margin-bottom:14px; padding:10px 14px; display:flex; align-items:center; justify-content:space-between;"><span style="font-size:13px;">🏠 Interesse no lote <b>${im.codigo}</b></span><button class="btn-sm btn-outline" id="verImovelLead">Ver lote</button></div>` : ''; })()}
+        ${(()=>{ const sugeridos = imoveisSugeridosParaLead(lead).filter(s=>s.imovel.id!==lead.imovelInteresseId); return sugeridos.length ? `<div class="card" style="margin-bottom:14px; padding:10px 14px;">
+          <label style="font-size:11px; font-weight:600; color:var(--latao); text-transform:uppercase; display:block; margin-bottom:8px;">🏠 Lotes sugeridos pra esse lead</label>
+          ${sugeridos.map(s=>`<div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:6px 0; border-top:1px solid var(--line);">
+            <span style="font-size:12.5px;"><b>${s.imovel.codigo}</b> — ${s.imovel.valores.valor?fmtMoney(s.imovel.valores.valor):'—'}${s.imovel.caracteristicas.areaTotal?` · ${s.imovel.caracteristicas.areaTotal}m²`:''} <span style="color:var(--ink-soft);">(${s.motivos.join(', ')})</span></span>
+            <button class="btn-sm btn-outline lote-sugerido-btn" data-id="${s.imovel.id}">Definir como interesse</button>
+          </div>`).join('')}
+        </div>` : ''; })()}
         ${lead.observacoes?`<p style="font-size:13px; color:var(--ink-soft);">${lead.observacoes}</p>`:''}
 
         <div class="card" style="margin-bottom:16px; padding:12px 14px; border-color:var(--azul);">
@@ -2265,6 +2327,14 @@ function openLeadDetail(id){
   if(btnAnalisarIA) btnAnalisarIA.addEventListener('click', e=> analisarLeadComIA(lead, e.target));
   const verImovelBtn = document.getElementById('verImovelLead');
   if(verImovelBtn) verImovelBtn.addEventListener('click', ()=>{ closeModal(); openImovelDetail(lead.imovelInteresseId); });
+  const btnRetomarLead = document.getElementById('btnRetomarLead');
+  if(btnRetomarLead) btnRetomarLead.addEventListener('click', ()=>{ closeModal(); openEnviarMensagemLead(lead); });
+  document.querySelectorAll('.lote-sugerido-btn').forEach(btn=>btn.addEventListener('click', ()=>{
+    lead.imovelInteresseId = btn.dataset.id;
+    save();
+    toast('Lote de interesse definido.');
+    openLeadDetail(id);
+  }));
   document.querySelectorAll('.interesse-real-pill').forEach(btn=>btn.addEventListener('click', ()=>{
     // Clique único marca/salva na hora -- clicar de novo na mesma opção desmarca (volta a "não informado").
     lead.interesseReal = (lead.interesseReal === btn.dataset.op) ? null : btn.dataset.op;

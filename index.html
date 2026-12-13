@@ -2779,8 +2779,113 @@ function produtoCorClass(produtoId){
   return PRODUTO_CORES[idx>=0 ? idx % PRODUTO_CORES.length : 0];
 }
 
+// ============================================================
+// Sincronização automática de estoque com os espelhos de vendas externos (Florabella e Flor
+// D'Aldeia). Lê direto dos bancos Supabase desses espelhos (projeto separado, dimcorretor-source,
+// acesso só leitura via chave anônima -- a mesma chave pública que já roda nos próprios sites dos
+// espelhos) e mantém o status de cada lote no ImobiCRM sempre batendo com o que está lá, sem
+// precisar de nenhuma ação manual. Roda sozinha toda vez que a tela de Lotes é aberta (no máximo
+// 1x por minuto, mesmo trocando de filtro na tela).
+// ============================================================
+const ESPELHO_SUPABASE_URL = 'https://gojbdfucqhkldefcfnzq.supabase.co';
+const ESPELHO_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdvamJkZnVjcWhrbGRlZmNmbnpxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQzMzA2MjcsImV4cCI6MjA5OTkwNjYyN30.J98iWUq2BgHHYibyfMIqFYqt2DrFIXVlwp85be5H5vU';
+let ultimaSincronizacaoEspelhos = 0;
+
+async function espelhoFetchKv(tabela, chaves){
+  const url = `${ESPELHO_SUPABASE_URL}/rest/v1/${tabela}?key=in.(${chaves.join(',')})&select=key,value`;
+  const resp = await fetch(url, { headers: { apikey: ESPELHO_ANON_KEY, Authorization: `Bearer ${ESPELHO_ANON_KEY}` } });
+  if(!resp.ok) throw new Error('Falha ao ler espelho (' + tabela + '): ' + resp.status);
+  const rows = await resp.json();
+  const porChave = {};
+  rows.forEach(r=> porChave[r.key] = r.value);
+  return porChave;
+}
+
+// Traduz os códigos de status usados nos espelhos pro status padrão do ImobiCRM. "X" (Flor
+// D'Aldeia) marca um número de lote que na verdade não existe/não é vendável -- por isso não tem
+// mapeamento e é ignorado.
+function statusEspelhoParaImovel(codigo){
+  const c = String(codigo||'').trim().toUpperCase();
+  if(c==='V' || c==='V/C' || c==='VENDIDO' || c==='P' || c==='PERMUTA') return 'Vendido';
+  if(c==='L' || c==='L/C' || c==='LIVRE') return 'Disponível';
+  if(c==='B' || c==='BLOQUEADO') return 'Em Negociação';
+  if(c==='R' || c==='RESERVADO') return 'Reservado';
+  return null;
+}
+
+// Aplica o mapa de status (e, pra lote novo que ainda não existe no CRM, o valor) de um espelho
+// sobre o estoque de um produto. Chave usada nos dois espelhos e no ImobiCRM: "quadra-lote".
+function aplicarSincronizacaoLotes(produto, statuses, valores){
+  let criados = 0, atualizados = 0;
+  const cp = produto.condicoesPadrao || condicoesPadraoDefault();
+  Object.keys(statuses).forEach(chave=>{
+    const statusNovo = statusEspelhoParaImovel(statuses[chave]);
+    if(!statusNovo) return;
+    const sep = chave.lastIndexOf('-');
+    if(sep<0) return;
+    const quadraStr = chave.slice(0,sep).trim();
+    const loteStr = chave.slice(sep+1).trim();
+    if(!quadraStr || !loteStr) return;
+
+    const existente = state.imoveis.find(i=> i.produtoId===produto.id && String(i.endereco.quadra||'').trim()===quadraStr && String(i.endereco.lote||'').trim()===loteStr);
+    if(existente){
+      if(existente.status !== statusNovo){ existente.status = statusNovo; atualizados++; }
+      return;
+    }
+    const v = (valores||{})[chave] || {};
+    const valor = Number(v.valorTotal||0);
+    if(!valor) return; // sem valor cadastrado no espelho pra esse número -- não parece ser um lote de verdade
+    state.imoveis.push({
+      id: uid(), produtoId: produto.id,
+      status: statusNovo,
+      endereco: {quadra:quadraStr, lote:loteStr},
+      caracteristicas: {areaTotal: ''},
+      valores: {valor},
+      condicoes: { entrada: Math.round(valor*(cp.entradaPercent||10)/100), meses: cp.meses, taxaJuros: cp.taxaJuros },
+      descricao: '', destaques: [], codigo: loteCodigo(quadraStr, loteStr),
+      fotos: [], destaque:false, visitas:0, dataCriacao: todayISO(), cadastradoPor: currentUser().id
+    });
+    criados++;
+  });
+  return {criados, atualizados};
+}
+
+async function sincronizarEstoqueComEspelhos(){
+  if(!sb || !isGestor()) return; // só o gestor sincroniza/grava estoque automaticamente
+  const agora = Date.now();
+  if(agora - ultimaSincronizacaoEspelhos < 60000) return;
+  ultimaSincronizacaoEspelhos = agora;
+  try{
+    const prodFDA = state.produtos.find(p=>/flor\s*d.?aldeia/i.test(p.nome));
+    const prodFlorabella = state.produtos.find(p=>/florabella/i.test(p.nome));
+    if(!prodFDA && !prodFlorabella) return;
+
+    let criados = 0, atualizados = 0;
+
+    if(prodFlorabella){
+      const kv = await espelhoFetchKv('florabella_kv', ['fb2_statuses','fb2_lotes_vals']);
+      const r = aplicarSincronizacaoLotes(prodFlorabella, kv.fb2_statuses || {}, kv.fb2_lotes_vals || {});
+      criados += r.criados; atualizados += r.atualizados;
+    }
+    if(prodFDA){
+      const kv = await espelhoFetchKv('fda_kv', ['fda_statuses','fda2_lotes_vals']);
+      const r = aplicarSincronizacaoLotes(prodFDA, kv.fda_statuses || {}, kv.fda2_lotes_vals || {});
+      criados += r.criados; atualizados += r.atualizados;
+    }
+
+    if(criados || atualizados){
+      save();
+      toast(`Estoque sincronizado com os espelhos: ${atualizados} lote(s) atualizado(s), ${criados} criado(s).`);
+      if(currentView==='imoveis') renderImovelList();
+    }
+  }catch(err){
+    console.log('Sincronização com espelhos não disponível agora:', String(err));
+  }
+}
+
 function renderImoveis(){
   const c = document.getElementById('content');
+  sincronizarEstoqueComEspelhos(); // roda em paralelo, sem travar a tela -- atualiza sozinha se achar mudança
   // Feature 6: seleção de empreendimento é obrigatória — auto-seleciona o primeiro produto se nenhum estiver escolhido
   if(state.produtos.length && (!imovelFilter.produto || !state.produtos.find(p=>p.nome===imovelFilter.produto))){
     imovelFilter.produto = state.produtos[0].nome;
@@ -3127,7 +3232,7 @@ async function gerarConteudoMarketingComIA(im, botao){
         valor: im.valores.valor || null,
         destaques: im.destaques || [],
         condicoes: im.condicoes || null,
-        cidade: state.config.cidades || null
+        cidade: prod ? (prod.cidade || null) : null
       },
       status: 'pendente',
       criado_por: userData?.user?.id || null

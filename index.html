@@ -3106,6 +3106,86 @@ function confirmImportLotes(mapped){
   });
 }
 
+// Pede pro bot gerar um texto de marketing (descrição de venda / post pra rede social) pro lote,
+// com base nos dados que já estão cadastrados -- mesmo padrão de fila/polling de analisarEquipeComIA.
+async function gerarConteudoMarketingComIA(im, botao){
+  if(!sb){ alert('Sem conexão com o servidor agora.'); return; }
+  const prod = state.produtos.find(p=>p.id===im.produtoId);
+  const textoOriginal = botao.textContent;
+  botao.textContent = 'Gerando...';
+  botao.disabled = true;
+  try{
+    const { data: userData } = await sb.auth.getUser();
+    const { data: inserido, error } = await sb.from('ia_geracao_fila').insert([{
+      tipo: 'conteudo_marketing',
+      entrada: {
+        produtoNome: prod ? prod.nome : null,
+        imovelCodigo: im.codigo,
+        quadra: im.endereco.quadra || null,
+        lote: im.endereco.lote || null,
+        areaTotal: im.caracteristicas.areaTotal || null,
+        valor: im.valores.valor || null,
+        destaques: im.destaques || [],
+        condicoes: im.condicoes || null,
+        cidade: state.config.cidades || null
+      },
+      status: 'pendente',
+      criado_por: userData?.user?.id || null
+    }]).select('id').single();
+    if(error || !inserido){ alert('Erro ao pedir conteúdo: ' + (error?.message||'tente novamente.')); return; }
+
+    const id = inserido.id;
+    const tentativas = 20; // ~1.5s * 20 = ~30s de espera máxima
+    for(let i=0; i<tentativas; i++){
+      await new Promise(res=>setTimeout(res, 1500));
+      const { data: item } = await sb.from('ia_geracao_fila').select('status, resultado, erro_msg').eq('id', id).single();
+      if(!item) continue;
+      if(item.status==='pronto'){ abrirConteudoMarketingModal(im, item.resultado || ''); return; }
+      if(item.status==='erro'){
+        alert('A IA não conseguiu gerar o conteúdo: ' + (item.erro_msg||'erro desconhecido') + '. Tente de novo em um instante.');
+        return;
+      }
+    }
+    alert('A geração demorou demais e foi cancelada. Tente de novo em um instante.');
+  }catch(err){
+    console.error(err);
+    alert('Erro ao pedir conteúdo de marketing.');
+  }finally{
+    botao.textContent = textoOriginal;
+    botao.disabled = false;
+  }
+}
+
+function abrirConteudoMarketingModal(im, texto){
+  const root = document.getElementById('modalRoot');
+  root.innerHTML = `
+    <div class="modal-overlay" id="overlay">
+      <div class="modal" style="max-width:640px; max-height:85vh; display:flex; flex-direction:column;">
+        <button class="btn-sm btn-outline modal-close" id="closeConteudoMkt">Fechar</button>
+        <h3 style="flex:0 0 auto;">📣 Conteúdo de marketing (IA) — ${im.codigo}</h3>
+        <div id="conteudoMktTexto" style="white-space:pre-wrap; font-size:13px; line-height:1.55; margin-top:8px; overflow-y:auto; flex:1 1 auto; min-height:0; padding-right:4px;">${texto || 'Sem conteúdo.'}</div>
+        <div class="modal-actions" style="flex:0 0 auto; margin-top:12px;">
+          <button class="btn-outline btn btn-sm" id="btnCopiarConteudoMkt">📋 Copiar texto</button>
+          <button class="btn btn-sm" id="btnUsarComoDescricao">Usar como descrição do lote</button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.getElementById('overlay').addEventListener('click', e=>{ if(e.target.id==='overlay') closeModal(); });
+  document.getElementById('closeConteudoMkt').addEventListener('click', closeModal);
+  document.getElementById('btnCopiarConteudoMkt').addEventListener('click', async ()=>{
+    try{ await navigator.clipboard.writeText(texto||''); toast('Texto copiado.'); }
+    catch(err){ console.error(err); alert('Não consegui copiar automaticamente — selecione o texto manualmente.'); }
+  });
+  document.getElementById('btnUsarComoDescricao').addEventListener('click', ()=>{
+    im.descricao = texto || '';
+    save();
+    toast('Descrição do lote atualizada.');
+    closeModal();
+    openImovelDetail(im.id);
+  });
+}
+
 function openImovelDetail(id){
   const im = state.imoveis.find(i=>i.id===id);
   if(!im) return;
@@ -3154,6 +3234,7 @@ function openImovelDetail(id){
             <button class="btn-outline btn btn-sm" id="btnVisita">+ Registrar visita</button>
             <button class="btn-outline btn btn-sm" id="btnDestaque">${im.destaque?'Remover destaque':'Marcar destaque'}</button>
             <button class="btn-outline btn btn-sm" id="btnFicha">🖨 Gerar ficha (PDF)</button>
+            <button class="btn-outline btn btn-sm" id="btnConteudoMkt">📣 Gerar conteúdo com IA</button>
           </div>
           ${isGestor() ? `
           <div style="display:flex; gap:8px;">
@@ -3214,6 +3295,7 @@ function openImovelDetail(id){
   document.getElementById('btnVisita').addEventListener('click', ()=>{ im.visitas = (im.visitas||0)+1; save(); openImovelDetail(id); });
   document.getElementById('btnDestaque').addEventListener('click', ()=>{ im.destaque = !im.destaque; save(); openImovelDetail(id); });
   document.getElementById('btnFicha').addEventListener('click', ()=>{ closeModal(); abrirFichaImovel(id); });
+  document.getElementById('btnConteudoMkt').addEventListener('click', e=> gerarConteudoMarketingComIA(im, e.target));
   const editImovelBtn = document.getElementById('editImovel');
   if(editImovelBtn) editImovelBtn.addEventListener('click', ()=>{ closeModal(); openImovelForm(im); });
   const delImovelBtn = document.getElementById('delImovel');
